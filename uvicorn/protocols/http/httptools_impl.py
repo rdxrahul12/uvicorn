@@ -530,10 +530,15 @@ class RequestResponseCycle:
             if not self.keep_alive and not has_connection_close:
                 content.append(b"connection: close\r\n")
 
-            if self.chunked_encoding is None and self.scope["method"] != "HEAD" and status_code not in (204, 304):
+            if self.chunked_encoding is None and self.scope["method"] != "HEAD" and status_code not in (204, 304) and self.scope.get("http_version", "1.1") != "1.0":
                 # Neither content-length nor transfer-encoding specified
                 self.chunked_encoding = True
                 content.append(b"transfer-encoding: chunked\r\n")
+            elif self.chunked_encoding is None and self.scope["method"] != "HEAD" and status_code not in (204, 304):
+                # HTTP/1.0 (or any case where chunked framing is not allowed):
+                # fall back to close-delimited framing, like h11 does.
+                self.chunked_encoding = False
+                self.expected_content_length = None
 
             content.append(b"\r\n")
             self.transport.write(b"".join(content))
@@ -559,15 +564,16 @@ class RequestResponseCycle:
                 self.transport.write(b"".join(content))
             else:
                 num_bytes = len(body)
-                if num_bytes > self.expected_content_length:
-                    raise RuntimeError("Response content longer than Content-Length")
-                else:
-                    self.expected_content_length -= num_bytes
+                if self.expected_content_length is not None:
+                    if num_bytes > self.expected_content_length:
+                        raise RuntimeError("Response content longer than Content-Length")
+                    else:
+                        self.expected_content_length -= num_bytes
                 self.transport.write(body)
 
             # Handle response completion
             if not more_body:
-                if self.expected_content_length != 0:
+                if self.expected_content_length is not None and self.expected_content_length != 0:
                     raise RuntimeError("Response content shorter than Content-Length")
                 self.response_complete = True
                 self.message_event.set()
